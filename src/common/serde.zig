@@ -16,11 +16,10 @@ pub fn serialize_page(page_struct: anytype) [muscle.PAGE_SIZE]u8 {
     return buffer;
 }
 
-pub fn deserialize_page(comptime T: type, buffer: []const u8) !T {
+pub fn deserialize_page(comptime T: type, buffer: []const u8) T {
     assert(buffer.len == muscle.PAGE_SIZE);
-
     var reader: std.Io.Reader = .fixed(buffer);
-    return try reader.takeStruct(T, .little);
+    return reader.takeStruct(T, .little) catch unreachable;
 }
 
 /// Every value starts with one byte: 0 = NULL (no payload), 1 = present.

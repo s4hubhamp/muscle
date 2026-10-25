@@ -662,3 +662,41 @@ fn validate_btree(metadata: *const muscle.database.SelectTableMetadataResult) !v
         }
     }
 }
+
+test "BTree releases pointer pins when a root split exhausts the cache" {
+    const fixture = try @import("helpers.zig").DatabaseFixture.init();
+    defer fixture.deinit();
+    const allocator = fixture.allocator();
+    try expect_success(try fixture.db.execute("create table records (id int primary key)", allocator));
+    const root = fixture.db.catalog.find_table("records").?.root;
+
+    // Two frames can hold the root and one child, but not both split children.
+    try std.testing.expect(fixture.db.pager.pages.items.len <= 2);
+    fixture.db.pager.cache_size = 2;
+    var tree = muscle.BTree.init(&fixture.query.context, root, .int);
+    const first_key = try serde.serialize(.{ .int = 1 }, allocator);
+    const second_key = try serde.serialize(.{ .int = 2 }, allocator);
+    const first_row = try allocator.alloc(u8, 2500);
+    @memset(first_row, 0);
+    @memcpy(first_row[0..first_key.len], first_key);
+    const second_row = try allocator.dupe(u8, first_row);
+    @memcpy(second_row[0..second_key.len], second_key);
+
+    try tree.insert(first_key, first_row);
+    try fixture.db.pager.commit(true);
+    const metadata_before = fixture.db.catalog.metadata.*;
+    try std.testing.expectError(error.CacheFull, tree.insert(second_key, second_row));
+    var frames = fixture.db.pager.page_table.valueIterator();
+    while (frames.next()) |frame| try std.testing.expectEqual(@as(usize, 0), frame.pin_count);
+
+    try fixture.db.pager.rollback();
+    fixture.db.catalog.metadata.* = metadata_before;
+    try std.testing.expectEqualSlices(u8, first_row, (try tree.find(first_key)).?);
+    try std.testing.expect((try tree.find(second_key)) == null);
+    try std.testing.expectEqual(root, try tree.find_first_leaf());
+    _ = try tree.seek(first_key, true);
+    try std.testing.expectError(error.DuplicateKey, tree.insert(first_key, first_row));
+    try std.testing.expectError(error.KeyNotFound, tree.delete(second_key));
+    frames = fixture.db.pager.page_table.valueIterator();
+    while (frames.next()) |frame| try std.testing.expectEqual(@as(usize, 0), frame.pin_count);
+}

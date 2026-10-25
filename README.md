@@ -43,3 +43,14 @@ zig build test-compile bench-build -Dtarget=x86_64-windows -Doptimize=ReleaseSaf
 Use `-Dtarget=aarch64-windows` for Windows on ARM. Cross-compilation checks code
 generation; file locking, reopening, and rollback tests must also run on Windows
 to validate native filesystem behavior.
+
+Inspect the performance profile of executable with `samply`:
+
+```sh
+zig test src/muscle.zig --test-filter "stress test randomized operations on larger dataset" --test-no-exec -O
+ReleaseFast -fno-strip -fno-omit-frame-pointer -femit-bin=./zig-out/bin/muscle-profile-test-2
+```
+
+```sh
+samply record ./zig-out/bin/muscle-profile-test-2
+```

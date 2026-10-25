@@ -16,14 +16,8 @@ const BoundedArray = muscle.common.BoundedArray;
 
 const logger = std.log.scoped(.page_manager);
 
-// Number of pages to cache
-// pub const MAX_CACHE_SIZE = 16384; // 64MB
-pub const MAX_CACHE_SIZE = 128; //
-
-comptime {
-    // Journal holds some pages in it's cache. Max dirty pages is max capacity journal can hold
-    assert(Journal.MAX_JOURNAL_UNSAVED_ENTRIES <= MAX_CACHE_SIZE);
-}
+// Default number of cached pages used by database callers.
+pub const DEFAULT_CACHE_SIZE = 128;
 
 // PageManager is responsible to manage pages of database file.
 // It's job is to read and interpret the page by page number
@@ -33,6 +27,7 @@ comptime {
 const PageManager = @This();
 
 allocator: std.mem.Allocator,
+cache_size: usize, // maximum number of resident pages
 
 io: IO,
 
@@ -40,29 +35,33 @@ journal: Journal,
 
 clock_position: usize,
 clock_reference_bits: []?u1,
-page_table: std.AutoHashMap(muscle.PageNumber, struct { index: usize, pinned: bool = false, dirty: bool = false }),
-pages: std.ArrayList(?Frame),
-n_pinned: usize, // both dirty and pinned pages
+page_table: PageTable,
+pages: std.ArrayList(?PageData),
 
-const Frame = struct {
+const PageTable = std.AutoHashMap(muscle.PageNumber, PageMeta);
+
+const PageData = struct {
     page_number: PageNumber,
     page: muscle.Page,
 };
 
-pub fn init(database_file_path: []const u8, allocator: std.mem.Allocator) !PageManager {
+const PageMeta = struct { index: usize, pin_count: usize = 0, dirty: bool = false };
+
+pub fn init(database_file_path: []const u8, cache_size: usize, allocator: std.mem.Allocator) !PageManager {
+    if (cache_size == 0) return error.InvalidCacheSize;
     logger.debug("Opening Database file.", .{});
     var io = try IO.init(allocator, database_file_path);
     errdefer io.deinit();
 
-    const clock_reference_bits = try allocator.alloc(?u1, MAX_CACHE_SIZE);
+    const clock_reference_bits = try allocator.alloc(?u1, cache_size);
     errdefer allocator.free(clock_reference_bits);
     for (clock_reference_bits) |*bit| {
         bit.* = null;
     }
 
-    var page_table: @FieldType(PageManager, "page_table") = .init(allocator);
+    var page_table = PageTable.init(allocator);
     errdefer page_table.deinit();
-    var pages = try std.ArrayList(?Frame).initCapacity(allocator, MAX_CACHE_SIZE);
+    var pages = try std.ArrayList(?PageData).initCapacity(allocator, cache_size);
     errdefer pages.deinit(allocator);
 
     var journal = try Journal.init(allocator, database_file_path);
@@ -70,13 +69,13 @@ pub fn init(database_file_path: []const u8, allocator: std.mem.Allocator) !PageM
 
     var self = PageManager{
         .allocator = allocator,
+        .cache_size = cache_size,
         .io = io,
         .journal = journal,
         .clock_position = 0,
         .clock_reference_bits = clock_reference_bits,
         .page_table = page_table,
         .pages = pages,
-        .n_pinned = 0,
     };
 
     try self.load_metadata();
@@ -108,32 +107,35 @@ fn load_metadata(self: *PageManager) !void {
     assert(self.pages.items.len == 0); // Should only get called from init()
     self.pages.appendAssumeCapacity(.{
         .page_number = 0,
-        .page = .{ .metadata_page = try serde.deserialize_page(DBMetadataPage, &buf) },
+        .page = .{ .metadata_page = serde.deserialize_page(DBMetadataPage, &buf) },
     });
     try self.page_table.put(0, .{ .index = 0 });
     self.clock_reference_bits[0] = 1;
 }
 
-// commit gets called when we reach `max_dirty_pages` OR before returning the results to client
-// guaranteeing that their updates are persisted.
-// If commit fails for any reason rollback will be called
-// execution_completed tells us that this is the call from execution engine, in which case we need to
-// clear our journal file.
+// commit gets called when we have to evict pages to make space OR when we are done with all updates in query
 pub fn commit(self: *PageManager, execution_completed: bool) !void {
     // persist journal
     try self.journal.persist();
 
-    for (self.pages.items) |frame| {
-        if (frame == null) continue;
+    for (self.pages.items) |data| {
+        if (data == null) continue;
 
-        const page_number = frame.?.page_number;
-        const info = self.page_table.getPtr(page_number) orelse unreachable;
-        if (info.dirty) {
+        const page_number = data.?.page_number;
+        const meta = self.page_table.getPtr(page_number) orelse unreachable;
+        if (meta.dirty) {
+            if (meta.pin_count > 0) {
+                assert(!execution_completed);
+                // Someone still has a mutable pointer and is in the middle of doing the updates
+                // @todo We could end up in a situation where all pages are pinned and we can't really evict anything to make space
+                continue;
+            }
+
             // @todo sequential IO to disk. Should be handled during file write
             _ = self.io.write(
                 page_number,
                 // dirty pages will always be inside the cache
-                &frame.?.page.to_serialized_bytes(),
+                &data.?.page.to_serialized_bytes(),
             ) catch |io_err| {
                 logger.err(
                     "Failed to save a page during commit. page number: {d} error: {any}\n",
@@ -142,7 +144,7 @@ pub fn commit(self: *PageManager, execution_completed: bool) !void {
                 return io_err;
             };
 
-            info.dirty = false;
+            meta.dirty = false;
         }
     }
 
@@ -162,8 +164,7 @@ pub fn rollback(self: *PageManager) !void {
             _ = try self.io.write(item.page_number, &item.page);
 
             // Cached pages may still contain the changes that were just rolled back
-            //
-            // @todo if we knew the type of page we are rolling back we can simply sync the
+            // @todo when we start keeping the page_type inside journal then we can simply sync the
             // page state with cache
             const removed = self.page_table.fetchRemove(item.page_number);
             if (removed) |kv| {
@@ -179,13 +180,14 @@ pub fn rollback(self: *PageManager) !void {
 
     // need to truncate file until first_newly_alloced
     if (self.journal.get_first_newly_alloced_page()) |first_newly_alloced| {
-        logger.debug("Truncated file to page number: {}\n", .{first_newly_alloced});
         try self.io.truncate(first_newly_alloced);
-        for (self.pages.items, 0..) |*frame, index| {
-            if (frame.*) |cached| {
+        logger.debug("Truncated file to page number: {}\n", .{first_newly_alloced});
+        for (self.pages.items, 0..) |data, index| {
+            if (data) |cached| {
                 if (cached.page_number >= first_newly_alloced) {
-                    _ = self.page_table.remove(cached.page_number);
-                    frame.* = null;
+                    const removed = self.page_table.remove(cached.page_number);
+                    assert(removed);
+                    self.pages.items[index] = null;
                     self.clock_reference_bits[index] = null;
                 }
             }
@@ -196,64 +198,67 @@ pub fn rollback(self: *PageManager) !void {
     logger.debug("Rollback Completed. Reverted {} pages.", .{n_reverted});
 }
 
-// update page inside the cache recording it's original state and
-// when we reach max dirty pages capacity then call commit
-pub fn update_page(self: *PageManager, page_number: muscle.PageNumber, page: anytype) !void {
-    // A following scenario can happen: we've given a page reference to someone but they did not
-    // call update page quick enough and in between their page gets evicted.
-    // Hence, we can't always expect the page which we are going to update to be inside our cache.
-    const PageT = comptime switch (@typeInfo(@TypeOf(page))) {
-        .pointer => |p| if (p.size == .one) p.child else @TypeOf(page),
-        else => @TypeOf(page),
-    };
-    const value: PageT = if (comptime @typeInfo(@TypeOf(page)) == .pointer) page.* else page;
-    if (!self.page_table.contains(page_number)) {
-        try self.load(PageT, page_number);
-    }
+pub fn get_mut(
+    self: *PageManager,
+    comptime tag: muscle.PageType,
+    page_number: muscle.PageNumber,
+) !*muscle.Page.value_type(tag) {
+    try self.load(tag, page_number);
 
-    const page_info = self.page_table.getPtr(page_number).?;
-    if (!page_info.dirty) {
-        const original_bytes = self.pages.items[page_info.index].?.page.to_serialized_bytes();
+    const meta = self.page_table.getPtr(page_number).?;
+    assert(meta.pin_count == 0); // in single threaded mode
+    meta.pin_count += 1;
+    const record = !meta.dirty;
+    meta.dirty = true;
+    self.clock_reference_bits[meta.index] = 1;
+    const page = &self.pages.items[meta.index].?.page;
+
+    if (record) {
+        const original_bytes = page.to_serialized_bytes();
         // if some page already dirty we know for sure that it's part of journal
-        // if page is not dirty it still can be part of journal.record because we might have
+        // if page is not dirty it still can be part of journal because we might have
         // updated it during previous partial commit(commit called from PageManager).
         // So it is the job of journal to record conditionally
         try self.journal.record(page_number, original_bytes);
-        page_info.dirty = true;
     }
-    self.pages.items[page_info.index].?.page = @unionInit(muscle.Page, @tagName(tag_for(muscle.Page, PageT)), value);
-    self.clock_reference_bits[page_info.index] = 1;
+
+    return switch (tag) {
+        .metadata_page => &page.metadata_page,
+        .data_page => &page.data_page,
+        .free_page => &page.free_page,
+        .overflow_page => &page.overflow_page,
+    };
 }
 
-fn tag_for(comptime U: type, comptime T: type) std.meta.Tag(U) {
-    inline for (@typeInfo(U).@"union".fields) |f| {
-        if (f.type == T) return @field(std.meta.Tag(U), f.name);
-    }
-    @compileError("type " ++ @typeName(T) ++ " is not a member of " ++ @typeName(U));
+pub fn get(
+    self: *PageManager,
+    comptime tag: muscle.PageType,
+    page_number: muscle.PageNumber,
+) !*const muscle.Page.value_type(tag) {
+    try self.load(tag, page_number);
+
+    const meta = self.page_table.getPtr(page_number).?;
+    assert(meta.pin_count == 0); // temp: single threaded
+    meta.pin_count += 1;
+    // @todo need to ensure if someone is holding mutable pointer we don't return the page until it gets released
+    self.clock_reference_bits[meta.index] = 1;
+    const page = &self.pages.items[meta.index].?.page;
+
+    return switch (tag) {
+        .metadata_page => &page.metadata_page,
+        .data_page => &page.data_page,
+        .free_page => &page.free_page,
+        .overflow_page => &page.overflow_page,
+    };
 }
 
-pub fn get_page(self: *PageManager, comptime T: type, page_number: muscle.PageNumber) !T {
-    if (!self.page_table.contains(page_number)) {
-        try self.load(T, page_number);
-    }
-
-    const info = self.page_table.get(page_number).?;
-    self.clock_reference_bits[info.index] = 1;
-    const page = self.pages.items[info.index].?.page;
-    assert(std.meta.activeTag(page) == tag_for(muscle.Page, T));
-
-    return @field(page, @tagName(tag_for(muscle.Page, T)));
+pub fn release(self: *PageManager, page_number: muscle.PageNumber) void {
+    const meta = self.page_table.getPtr(page_number).?;
+    meta.pin_count -= 1;
 }
 
-// if page is not inside the cache, loads it and stores inside the cache
-fn load(self: *PageManager, comptime T: type, page_number: muscle.PageNumber) !void {
-    if (self.page_table.get(page_number)) |info| {
-        self.clock_reference_bits[info.index] = 1;
-        return;
-    }
-
-    var buf = [_]u8{0} ** PAGE_SIZE;
-    const bytes_read = self.io.read(page_number, &buf) catch {
+fn read_raw(self: *PageManager, page_number: muscle.PageNumber, buf: []u8) void {
+    const bytes_read = self.io.read(page_number, buf) catch {
         @panic("Page is not present. The call to fetch invalid page should not have been made.");
     };
 
@@ -262,18 +267,31 @@ fn load(self: *PageManager, comptime T: type, page_number: muscle.PageNumber) !v
     }
 
     if (bytes_read != PAGE_SIZE) @panic("Page is corrupted.");
-
-    const frame = Frame{
-        .page_number = page_number,
-        .page = @unionInit(muscle.Page, @tagName(tag_for(muscle.Page, T)), try serde.deserialize_page(T, &buf)),
-    };
-    try self.cache_frame(frame, false);
 }
 
-fn cache_frame(self: *PageManager, frame: Frame, mark_dirty: bool) !void {
+/// Loads the page from disk and caches it
+fn load(self: *PageManager, comptime tag: muscle.PageType, page_number: muscle.PageNumber) !void {
+    if (self.page_table.get(page_number)) |info| {
+        self.clock_reference_bits[info.index] = 1;
+        return;
+    }
+
+    var buf = [_]u8{0} ** PAGE_SIZE;
+    self.read_raw(page_number, &buf);
+    try self.cache(.{ .page_number = page_number, .page = muscle.Page.init_from_bytes(tag, &buf) }, false);
+}
+
+fn cache(self: *PageManager, data: PageData, mark_dirty: bool) !void {
+    // Avoid one page being placed in two slots
+    if (self.page_table.getPtr(data.page_number)) |meta| {
+        if (mark_dirty) meta.dirty = true;
+        self.pages.items[meta.index] = data;
+        return;
+    }
+
     // Allocate before choosing a victim so failure preserves all cached mappings.
     try self.page_table.ensureUnusedCapacity(1);
-    if (self.pages.items.len < MAX_CACHE_SIZE) {
+    if (self.pages.items.len < self.cache_size) {
         try self.pages.ensureUnusedCapacity(self.allocator, 1);
     }
     const index = self.next_free_slot() orelse blk: {
@@ -282,16 +300,16 @@ fn cache_frame(self: *PageManager, frame: Frame, mark_dirty: bool) !void {
     };
 
     if (index == self.pages.items.len) {
-        self.pages.appendAssumeCapacity(frame);
+        self.pages.appendAssumeCapacity(data);
     } else {
         if (self.pages.items[index]) |victim| {
             const removed = self.page_table.remove(victim.page_number);
             assert(removed);
         }
-        self.pages.items[index] = frame;
+        self.pages.items[index] = data;
     }
 
-    self.page_table.putAssumeCapacity(frame.page_number, .{
+    self.page_table.putAssumeCapacity(data.page_number, .{
         .index = index,
         .dirty = mark_dirty,
     });
@@ -309,17 +327,17 @@ fn next_free_slot(self: *PageManager) ?usize {
     }
 
     if (idx == null) {
-        if (self.pages.items.len < MAX_CACHE_SIZE) {
+        if (self.pages.items.len < self.cache_size) {
             idx = self.pages.items.len;
         } else {
-            // Two passes give every referenced frame one second chance.
+            // Two passes give every referenced page second chance.
             var scanned: usize = 0;
             while (scanned < 2 * self.pages.items.len) : (scanned += 1) {
                 const index = self.clock_position;
                 self.clock_position = (index + 1) % self.pages.items.len;
                 const victim = self.pages.items[index].?;
-                const info = self.page_table.get(victim.page_number).?;
-                if (info.pinned or info.dirty) continue;
+                const meta = self.page_table.get(victim.page_number).?;
+                if (meta.pin_count > 0 or meta.dirty) continue;
 
                 if (self.clock_reference_bits[index] == 1) {
                     self.clock_reference_bits[index] = 0;
@@ -332,10 +350,13 @@ fn next_free_slot(self: *PageManager) ?usize {
         }
     }
 
-    return idx orelse null;
+    return idx;
 }
 
-pub fn alloc_free_page(self: *PageManager, comptime tag: muscle.PageType, metadata: *DBMetadataPage) !muscle.PageNumber {
+pub fn get_free(self: *PageManager, comptime tag: muscle.PageType, metadata: *DBMetadataPage) !struct {
+    page_number: muscle.PageNumber,
+    ptr: *muscle.Page.value_type(tag),
+} {
     if (metadata.first_free_page == 0) {
         //
         // Because the page is not on the disk we need to make sure it's pinned / marked dirty in cache
@@ -343,21 +364,31 @@ pub fn alloc_free_page(self: *PageManager, comptime tag: muscle.PageType, metada
         //
 
         const free_page_number = metadata.total_pages;
-        try self.cache_frame(.{ .page_number = free_page_number, .page = muscle.Page.init(tag) }, true);
+        // Calling cache() directly avoids reading the page from disk
+        try self.cache(.{ .page_number = free_page_number, .page = muscle.Page.init(tag) }, true);
         // Save to journal so we can revert in case of rollback
         self.journal.maybe_set_first_newly_alloced_page(free_page_number);
         metadata.total_pages += 1;
-        return free_page_number;
+        return .{ .page_number = free_page_number, .ptr = try self.get_mut(tag, free_page_number) };
     } else {
         const free_page_number = metadata.first_free_page;
-        const free_page = try self.get_page(FreePage, free_page_number);
-        metadata.first_free_page = free_page.next;
-        metadata.free_pages -= 1;
-        var new_page = muscle.Page.init(tag);
-        switch (new_page) {
-            inline else => |*payload| try self.update_page(free_page_number, payload),
+
+        {
+            const meta = self.page_table.get(free_page_number);
+            assert(meta == null or meta.?.pin_count == 0);
         }
-        return free_page_number;
+
+        var next_free_page: muscle.PageNumber = 0;
+        {
+            const free_page = try self.get(.free_page, free_page_number);
+            defer self.release(free_page_number);
+            next_free_page = free_page.next;
+        }
+
+        metadata.first_free_page = next_free_page;
+        metadata.free_pages -= 1;
+        try self.cache(.{ .page_number = free_page_number, .page = muscle.Page.init(tag) }, true);
+        return .{ .page_number = free_page_number, .ptr = try self.get_mut(tag, free_page_number) };
     }
 }
 
@@ -370,7 +401,19 @@ pub fn free(self: *PageManager, metadata: *DBMetadataPage, page_number: PageNumb
     metadata.first_free_page = page_number;
     metadata.free_pages += 1;
 
-    try self.update_page(page_number, &free_page);
+    // The page we are freeing is allowed to be dirty but it can't be pinned
+    if (self.page_table.getPtr(page_number)) |meta| {
+        assert(meta.pin_count == 0);
+        // Record original state inside journal
+        if (!meta.dirty) {
+            const original = self.pages.items[meta.index].?;
+            assert(original.page_number == page_number);
+            const original_bytes = original.page.to_serialized_bytes();
+            try self.journal.record(page_number, original_bytes);
+        }
+    }
+
+    try self.cache(.{ .page = .{ .free_page = free_page }, .page_number = page_number }, true);
 }
 
 test {

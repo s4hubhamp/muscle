@@ -43,7 +43,12 @@ pub fn init(allocator: std.mem.Allocator, pager: *PageManager) !Self {
     self.metadata = try allocator.create(page_types.DBMetadataPage);
     self.tables = .init(allocator);
 
-    self.metadata.* = try pager.get_page(page_types.DBMetadataPage, 0);
+    {
+        const saved_metadata = try pager.get(.metadata_page, 0);
+        defer pager.release(0);
+        self.metadata.* = saved_metadata.*;
+    }
+
     const parsed = try std.json.parseFromSlice(
         []SerializableTable,
         allocator,
@@ -122,7 +127,9 @@ pub fn create_table(self: *Self, pager: *muscle.PageManager, new_table: muscle.T
     const copy = try new_table.clone(self.allocator);
     try self.tables.put(copy.name, copy);
     try self.update_metadata();
-    try pager.update_page(0, self.metadata);
+    const page = try pager.get_mut(.metadata_page, 0);
+    defer pager.release(0);
+    page.* = self.metadata.*;
 }
 
 pub fn update_table(self: *Self, pager: *PageManager, updated_table: muscle.Table) !void {
@@ -134,5 +141,7 @@ pub fn update_table(self: *Self, pager: *PageManager, updated_table: muscle.Tabl
 
     try self.tables.put(copy.name, copy);
     try self.update_metadata();
-    try pager.update_page(0, self.metadata);
+    const page = try pager.get_mut(.metadata_page, 0);
+    defer pager.release(0);
+    page.* = self.metadata.*;
 }

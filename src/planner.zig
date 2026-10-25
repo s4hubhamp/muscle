@@ -333,7 +333,10 @@ const SeqentialScanPlan = struct {
             self.init = true;
         }
 
-        var page = try self.context.pager.get_page(muscle.page_types.Page, self.curr_page);
+        const pager = self.context.pager;
+        var page = try pager.get(.data_page, self.curr_page);
+        var release: ?muscle.PageNumber = self.curr_page;
+        defer if (release) |n| pager.release(n);
 
         if (self.curr_slot >= page.num_slots) {
             if (page.right == 0) {
@@ -341,8 +344,11 @@ const SeqentialScanPlan = struct {
                 return null;
             }
 
-            self.curr_page = page.right;
-            page = try self.context.pager.get_page(muscle.page_types.Page, self.curr_page);
+            const next_page = page.right;
+            pager.release(self.curr_page);
+            self.curr_page = next_page;
+            page = try pager.get(.data_page, self.curr_page);
+            release = self.curr_page;
             std.debug.assert(page.num_slots > 0); // If there are more than one leaf pages in btree then they must be non empty
             self.curr_slot = 0;
         }
@@ -495,7 +501,12 @@ const RangeScanPlan = struct {
         if (self.limit) |limit| if (self.collected >= limit) return null;
         if (!self.initialized) try self.initialize();
         if (self.done) return null;
-        var page = try self.context.pager.get_page(muscle.page_types.Page, self.curr_page);
+
+        const pager = self.context.pager;
+        var page = try pager.get(.data_page, self.curr_page);
+        var release: muscle.PageNumber = self.curr_page;
+        defer pager.release(release);
+
         while (self.curr_slot >= page.num_slots) {
             if (page.right == 0) {
                 self.done = true;
@@ -503,8 +514,11 @@ const RangeScanPlan = struct {
             }
             self.curr_page = page.right;
             self.curr_slot = 0;
-            page = try self.context.pager.get_page(muscle.page_types.Page, self.curr_page);
+            page = try pager.get(.data_page, self.curr_page);
+            pager.release(release);
+            release = self.curr_page;
         }
+
         const cell = page.cell_at_slot(self.curr_slot);
         if (self.upper) |upper| {
             const key_type = self.table.columns.get(self.table.primary_key).?.data_type;

@@ -20,7 +20,7 @@ pub const Muscle = struct {
     catalog: muscle.Catalog_Manager,
 
     pub fn init(allocator: std.mem.Allocator, database_file_path: []const u8) !Muscle {
-        var pager = try PageManager.init(database_file_path, allocator);
+        var pager = try PageManager.init(database_file_path, PageManager.DEFAULT_CACHE_SIZE, allocator);
         errdefer pager.deinit();
 
         // call rollback to sync if we had crashed earlier
@@ -249,11 +249,9 @@ pub const Muscle = struct {
             try new_table.columns.put(context.arena, column.name, column);
         }
 
-        const root_page_number = try context.pager.alloc_free_page(.data_page, context.catalog.metadata);
-        // initialize root page
-        const root_page = page_types.Page.init();
-        try context.pager.update_page(root_page_number, &root_page);
-        new_table.root = root_page_number;
+        const root = try context.pager.get_free(.data_page, context.catalog.metadata);
+        defer context.pager.release(root.page_number);
+        new_table.root = root.page_number;
         try context.catalog.create_table(context.pager, new_table);
     }
 
@@ -290,13 +288,13 @@ pub const Muscle = struct {
         const primary_key_data_type = table.columns.get(table.primary_key).?.data_type;
         var first_page_in_level: ?muscle.PageNumber = table.root;
         var curr_page_number: muscle.PageNumber = undefined;
-        var curr_page: page_types.Page = undefined;
+        var curr_page: *const page_types.Page = undefined;
 
         const collect_page_info = struct {
             fn f(
                 map: *std.AutoHashMap(muscle.PageNumber, SelectTableMetadataResult.DBPageMetadata),
                 _page_number: muscle.PageNumber,
-                _page: page_types.Page,
+                _page: *const page_types.Page,
                 _primary_key_data_type: muscle.DataType,
             ) !void {
                 var page_info = SelectTableMetadataResult.DBPageMetadata{
@@ -331,7 +329,7 @@ pub const Muscle = struct {
         while (first_page_in_level != null) {
             result.btree_height += 1;
             curr_page_number = first_page_in_level.?;
-            curr_page = try context.pager.get_page(page_types.Page, curr_page_number);
+            curr_page = try context.pager.get(.data_page, curr_page_number);
             first_page_in_level =
                 if (!curr_page.is_leaf()) curr_page.child_at_slot(0) else null;
 
@@ -346,9 +344,10 @@ pub const Muscle = struct {
                     result.btree_internal_pages += 1;
                 }
 
+                context.pager.release(curr_page_number);
                 curr_page_number = curr_page.right;
                 if (curr_page_number != 0) {
-                    curr_page = try context.pager.get_page(page_types.Page, curr_page_number);
+                    curr_page = try context.pager.get(.data_page, curr_page_number);
                 }
             }
         }
@@ -371,8 +370,10 @@ pub const Muscle = struct {
                 }
 
                 free_pages.push(curr_page_number);
-                const curr_page = try context.pager.get_page(page_types.FreePage, curr_page_number);
-                curr_page_number = curr_page.next;
+                const curr_page = try context.pager.get(.free_page, curr_page_number);
+                const next = curr_page.next;
+                context.pager.release(curr_page_number);
+                curr_page_number = next;
             }
         }
 

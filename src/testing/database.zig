@@ -80,7 +80,11 @@ test "SELECT exact lookups find text keys across B-tree leaves" {
         try std.testing.expect((try fixture.db.execute(sql, fixture.allocator())) == .data);
     }
     const table = fixture.db.catalog.find_table("records").?;
-    try std.testing.expect(!(try fixture.db.pager.get_page(page_types.Page, table.root)).is_leaf());
+    {
+        const root = try fixture.db.pager.get(.data_page, table.root);
+        defer fixture.db.pager.release(table.root);
+        try std.testing.expect(!root.is_leaf());
+    }
     for ([_][]const u8{ "key00", "key12", "key23" }) |key| {
         const sql = try std.fmt.allocPrint(fixture.allocator(), "select * from records where name = '{s}'", .{key});
         try expect_sql_rows(fixture, sql, &.{&.{ .{ .txt = key }, .{ .txt = &payload } }});
@@ -99,7 +103,11 @@ fn range_fixture() !*DatabaseFixture {
         try std.testing.expect((try fixture.db.execute(sql, fixture.allocator())) == .data);
     }
     const table = fixture.db.catalog.find_table("records").?;
-    try std.testing.expect(!(try fixture.db.pager.get_page(page_types.Page, table.root)).is_leaf());
+    {
+        const root = try fixture.db.pager.get(.data_page, table.root);
+        defer fixture.db.pager.release(table.root);
+        try std.testing.expect(!root.is_leaf());
+    }
     return fixture;
 }
 
@@ -422,8 +430,11 @@ test "BTree UPDATE moves keys across leaves and preserves row contents" {
     const insert = try std.fmt.allocPrint(fixture.allocator(), "insert into records (name) values ('{s}')", .{name});
     for (0..24) |_| try std.testing.expect((try fixture.db.execute(insert, fixture.allocator())) == .data);
     const table = fixture.db.catalog.find_table("records").?;
-    const root = try fixture.db.pager.get_page(page_types.Page, table.root);
-    try std.testing.expect(!root.is_leaf());
+    {
+        const root = try fixture.db.pager.get(.data_page, table.root);
+        defer fixture.db.pager.release(table.root);
+        try std.testing.expect(!root.is_leaf());
+    }
     var tree = muscle.BTree.init(&fixture.query.context, table.root, .int);
     const original = try fixture.db.execute("select * from records", fixture.allocator());
     const changed = try fixture.allocator().dupe(u8, original.data.rows.items[0]);
@@ -610,17 +621,23 @@ test "create_table keeps explicit and generated primary keys first" {
         try serde.serialize_value(&expected, .{ .txt = "after" });
         try serde.serialize_value(&expected, .{ .int = 20 });
         const root = db.catalog.find_table("records").?.root;
-        var page = try db.pager.get_page(page_types.Page, root);
-        try std.testing.expectEqual(@as(u16, 2), page.num_slots);
-        try std.testing.expectEqualSlices(u8, expected.const_slice(), page.cell_at_slot(0).content);
+        {
+            const page = try db.pager.get(.data_page, root);
+            defer db.pager.release(root);
+            try std.testing.expectEqual(@as(u16, 2), page.num_slots);
+            try std.testing.expectEqualSlices(u8, expected.const_slice(), page.cell_at_slot(0).content);
+        }
 
         try expect_delete_count(try db.execute(
             try std.fmt.allocPrint(allocator, "DELETE FROM records WHERE {s} = 1", .{case.key}),
             allocator,
         ), 1);
-        page = try db.pager.get_page(page_types.Page, root);
-        try std.testing.expectEqual(@as(u16, 1), page.num_slots);
-        try std.testing.expectEqual(@as(i64, 2), std.mem.readInt(i64, page.cell_at_slot(0).content[1..9], .little));
+        {
+            const page = try db.pager.get(.data_page, root);
+            defer db.pager.release(root);
+            try std.testing.expectEqual(@as(u16, 1), page.num_slots);
+            try std.testing.expectEqual(@as(i64, 2), std.mem.readInt(i64, page.cell_at_slot(0).content[1..9], .little));
+        }
     }
 }
 

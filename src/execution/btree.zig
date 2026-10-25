@@ -37,28 +37,23 @@ const PathDetail = struct {
 fn search_internal(self: *const Self, key: []const u8) !std.ArrayList(PathDetail) {
     var path = std.ArrayList(PathDetail).empty;
     var page_number = self.root_page_number;
-    var node = try self.context.pager.get_page(Page, page_number);
 
-    // while we don't reach to leaf node
-    while (!node.is_leaf()) {
-        const search_result = node.search(key, self.primary_key_data_type);
+    while (true) {
+        const current = page_number;
+        const node = try self.context.pager.get(.data_page, current);
+        defer self.context.pager.release(current);
+        if (node.is_leaf()) break;
 
-        const child_index = sw: switch (search_result) {
-            .found => |i| {
-                break :sw i;
-            },
-            .go_down => |i| {
-                break :sw i;
-            },
+        const child_index = switch (node.search(key, self.primary_key_data_type)) {
+            .found, .go_down => |i| i,
         };
         const path_detail = PathDetail{
-            .parent = page_number,
+            .parent = current,
             .child_index = child_index,
             .child = node.child_at_slot(child_index),
         };
-        page_number = path_detail.child;
-        node = try self.context.pager.get_page(Page, page_number);
         try path.append(self.context.arena, path_detail);
+        page_number = path_detail.child;
     }
 
     return path;
@@ -69,7 +64,8 @@ pub fn find(self: *Self, key: []const u8) !?muscle.page_types.EncodedCellContent
     var path = try self.search_internal(key);
     defer path.deinit(self.context.arena);
     const leaf_page = if (path.pop()) |parent| parent.child else self.root_page_number;
-    const leaf = try self.context.pager.get_page(Page, leaf_page);
+    const leaf = try self.context.pager.get(.data_page, leaf_page);
+    defer self.context.pager.release(leaf_page);
     return switch (leaf.search(key, self.primary_key_data_type)) {
         .found => |slot| try self.context.arena.dupe(u8, leaf.cell_at_slot(slot).content),
         .go_down => null,
@@ -79,7 +75,9 @@ pub fn find(self: *Self, key: []const u8) !?muscle.page_types.EncodedCellContent
 pub fn find_first_leaf(self: *Self) !muscle.PageNumber {
     var curr = self.root_page_number;
     while (true) {
-        var curr_page = try self.context.pager.get_page(page_types.Page, curr);
+        const current = curr;
+        const curr_page = try self.context.pager.get(.data_page, current);
+        defer self.context.pager.release(current);
         if (curr_page.is_leaf()) return curr;
         curr = curr_page.cell_at_slot(0).left_child;
     }
@@ -92,7 +90,8 @@ pub fn seek(self: *Self, key: []const u8, inclusive: bool) !struct { page: muscl
     var path = try self.search_internal(key);
     defer path.deinit(self.context.arena);
     const page = if (path.pop()) |parent| parent.child else self.root_page_number;
-    const leaf = try self.context.pager.get_page(Page, page);
+    const leaf = try self.context.pager.get(.data_page, page);
+    defer self.context.pager.release(page);
     const slot = switch (leaf.search(key, self.primary_key_data_type)) {
         .found => |slot| if (inclusive) slot else slot + 1,
         .go_down => |slot| slot,
@@ -119,10 +118,14 @@ pub fn insert(self: *Self, key: []const u8, cell_bytes: []const u8) !void {
         target_leaf_page = leaf_parent_info.child;
     }
 
-    var leaf_node = try self.context.pager.get_page(Page, target_leaf_page);
+    const search_result = blk: {
+        const leaf = try self.context.pager.get(.data_page, target_leaf_page);
+        defer self.context.pager.release(target_leaf_page);
+        break :blk leaf.search(key, self.primary_key_data_type);
+    };
     const cell = Cell.init(cell_bytes, null);
 
-    switch (leaf_node.search(key, self.primary_key_data_type)) {
+    switch (search_result) {
         .found => {
             return error.DuplicateKey;
         },
@@ -159,17 +162,24 @@ pub fn update(self: *Self, key: []const u8, cell_bytes: []const u8) !void {
         target_leaf_page = leaf_parent_info.child;
     }
 
-    var leaf_node = try self.context.pager.get_page(Page, target_leaf_page);
+    const search_result = blk: {
+        const leaf = try self.context.pager.get(.data_page, target_leaf_page);
+        defer self.context.pager.release(target_leaf_page);
+        break :blk leaf.search(key, self.primary_key_data_type);
+    };
 
-    switch (leaf_node.search(key, self.primary_key_data_type)) {
+    switch (search_result) {
         .found => |update_at_slot| {
             const new_key = cell.get_keys_slice(false, self.primary_key_data_type);
             if (serde.compare_serialized_bytes(self.primary_key_data_type, key, new_key) != .eq) {
                 var destination_path = try self.search_internal(new_key);
                 defer destination_path.deinit(self.context.arena);
                 const destination_page = if (destination_path.pop()) |parent| parent.child else self.root_page_number;
-                const destination = try self.context.pager.get_page(Page, destination_page);
-                if (destination.search(new_key, self.primary_key_data_type) == .found) return error.DuplicateKey;
+                {
+                    const destination = try self.context.pager.get(.data_page, destination_page);
+                    defer self.context.pager.release(destination_page);
+                    if (destination.search(new_key, self.primary_key_data_type) == .found) return error.DuplicateKey;
+                }
 
                 // Preserve caller-provided slices that may reference pages changed by delete.
                 const saved_key = try self.context.arena.dupe(u8, key);
@@ -213,9 +223,13 @@ pub fn delete(self: *Self, key: []const u8) !void {
         target_leaf_page = leaf_parent_info.child;
     }
 
-    var leaf_node = try self.context.pager.get_page(Page, target_leaf_page);
+    const search_result = blk: {
+        const leaf = try self.context.pager.get(.data_page, target_leaf_page);
+        defer self.context.pager.release(target_leaf_page);
+        break :blk leaf.search(key, self.primary_key_data_type);
+    };
 
-    switch (leaf_node.search(key, self.primary_key_data_type)) {
+    switch (search_result) {
         .found => |delete_at_slot| {
             try self.balance(
                 target_leaf_page,
@@ -269,7 +283,10 @@ fn balance(
         propagated_changes: TreeChangeInfo,
     },
 ) !void {
-    var target_page = try self.context.pager.get_page(Page, target_page_number);
+    const pager = self.context.pager;
+    const target_page = try pager.get_mut(.data_page, target_page_number);
+    var target_pinned = true;
+    defer if (target_pinned) pager.release(target_page_number);
     const is_leaf = target_page.is_leaf();
     const is_root = parent_page_number == null;
 
@@ -277,58 +294,45 @@ fn balance(
 
     if (is_root) {
         if (is_leaf) {
-            var save = true;
             switch (modification_request.leaf_operation) {
                 .insert => |data| {
                     target_page.insert(data.cell, data.insert_at_slot) catch {
-                        save = false;
-                        try self.split_leaf_root(&target_page, target_page_number, true, data.cell, data.insert_at_slot);
+                        try self.split_leaf_root(target_page, true, data.cell, data.insert_at_slot);
                     };
                 },
 
                 .update => |data| {
                     target_page.update(data.cell, data.update_at_slot) catch {
-                        save = false;
-                        try self.split_leaf_root(&target_page, target_page_number, false, data.cell, data.update_at_slot);
+                        try self.split_leaf_root(target_page, false, data.cell, data.update_at_slot);
                     };
                 },
 
                 .delete => |data| {
                     target_page.remove(data.delete_at_slot);
-                    save = true;
                 },
             }
-
-            if (save) try self.context.pager.update_page(target_page_number, &target_page);
         } else {
             const space_needed = try self.calculate_space_after_modifications(
-                &target_page,
+                target_page,
                 &modification_request.propagated_changes,
             );
 
             if (space_needed <= Page.CONTENT_MAX_SIZE) {
                 try self.update_internal_node_with_change_info(
-                    &target_page,
+                    target_page,
                     &modification_request.propagated_changes,
                 );
 
-                // if root becomes empty after update, then right child will become new root
+                // if root becomes empty after update, then copy right_child into root and free right_child
                 if (target_page.content_size == 0) {
-                    // copy the right_child stuff inside root and free right child
-                    const right_child = target_page.right_child;
-                    assert(right_child > 0);
-                    target_page = try self.context.pager.get_page(Page, right_child);
-                    try self.context.pager.free(self.context.catalog.metadata, right_child);
+                    const right_number = target_page.right_child;
+                    const right = try pager.get(.data_page, right_number);
+                    target_page.* = right.*;
+                    pager.release(right_number);
+                    try pager.free(self.context.catalog.metadata, right_number);
                 }
-
-                // persist
-                try self.context.pager.update_page(target_page_number, &target_page);
             } else {
-                try self.split_internal_root(
-                    &target_page,
-                    target_page_number,
-                    modification_request.propagated_changes,
-                );
+                try self.split_internal_root(target_page, modification_request.propagated_changes);
             }
         }
 
@@ -336,13 +340,13 @@ fn balance(
     }
 
     if (is_leaf) {
-        var save = true;
         switch (modification_request.leaf_operation) {
             .insert => |data| {
                 target_page.insert(data.cell, data.insert_at_slot) catch {
-                    save = false;
-
+                    pager.release(target_page_number);
+                    target_pinned = false;
                     var siblings = LoadedSiblings{};
+                    defer self.release_siblings(&siblings);
                     try self.load_siblings(parent_page_number.?, target_page_slot_inside_parent.?, &siblings);
 
                     // distribute
@@ -352,9 +356,10 @@ fn balance(
 
             .update => |data| {
                 target_page.update(data.cell, data.update_at_slot) catch {
-                    save = false;
-
+                    pager.release(target_page_number);
+                    target_pinned = false;
                     var siblings = LoadedSiblings{};
+                    defer self.release_siblings(&siblings);
                     try self.load_siblings(parent_page_number.?, target_page_slot_inside_parent.?, &siblings);
 
                     // distribute
@@ -375,23 +380,25 @@ fn balance(
                         .sibling_page_number = 0,
                         .sibling_slot_index = target_page_slot_inside_parent.?,
                     });
+                    pager.release(target_page_number);
+                    target_pinned = false;
                     try self.free_page(target_page_number);
-                    save = false;
                 }
             },
         }
-
-        if (save) try self.context.pager.update_page(target_page_number, &target_page);
     } else {
         // internal nodes
 
         const space_needed = try self.calculate_space_after_modifications(
-            &target_page,
+            target_page,
             &modification_request.propagated_changes,
         );
 
         if (space_needed == 0 or space_needed > Page.CONTENT_MAX_SIZE) {
+            pager.release(target_page_number);
+            target_pinned = false;
             var siblings = LoadedSiblings{};
+            defer self.release_siblings(&siblings);
             try self.load_siblings(parent_page_number.?, target_page_slot_inside_parent.?, &siblings);
 
             next_change_info = try self.modify_internal_node(
@@ -401,16 +408,18 @@ fn balance(
             );
         } else {
             try self.update_internal_node_with_change_info(
-                &target_page,
+                target_page,
                 &modification_request.propagated_changes,
             );
 
             // assert that we should not end up removing all cells
             assert(target_page.num_slots > 0);
-
-            // persist
-            try self.context.pager.update_page(target_page_number, target_page);
         }
+    }
+
+    if (target_pinned) {
+        pager.release(target_page_number);
+        target_pinned = false;
     }
 
     // no further balancing is needed
@@ -439,15 +448,34 @@ fn balance(
 }
 
 const MAX_LOADED_SIBLINGS = 3;
-const LoadedSiblings = BoundedArray(struct { page_number: muscle.PageNumber, page: Page, slot_index: Page.SlotArrayIndex }, MAX_LOADED_SIBLINGS);
+const LoadedSiblings = BoundedArray(
+    struct {
+        page_number: muscle.PageNumber,
+        page: *Page,
+        pinned: bool = true,
+        slot_index: Page.SlotArrayIndex,
+    },
+    MAX_LOADED_SIBLINGS,
+);
+fn release_siblings(self: *Self, siblings: *LoadedSiblings) void {
+    for (siblings.slice()) |*sibling| {
+        if (sibling.pinned) {
+            self.context.pager.release(sibling.page_number);
+            sibling.pinned = false;
+        }
+    }
+}
+
 // @Perf we can just use left and right pointers instead of using parent
+// @Perf use heap?
 fn load_siblings(
     self: *Self,
     parent_page_number: muscle.PageNumber,
     child_index: u16,
     siblings: *LoadedSiblings,
 ) !void {
-    const parent = try self.context.pager.get_page(Page, parent_page_number);
+    const parent = try self.context.pager.get(.data_page, parent_page_number);
+    defer self.context.pager.release(parent_page_number);
 
     var num_siblings_per_side: u8 = 1;
     if (child_index == 0 or child_index == parent.num_slots) num_siblings_per_side = 2;
@@ -458,7 +486,7 @@ fn load_siblings(
         const page_number = parent.child_at_slot(@intCast(index));
         siblings.push(.{
             .page_number = page_number,
-            .page = try self.context.pager.get_page(Page, page_number),
+            .page = try self.context.pager.get_mut(.data_page, page_number),
             .slot_index = @intCast(index),
         });
     }
@@ -467,24 +495,23 @@ fn load_siblings(
 fn update_left_pointer(self: *Self, page_number: muscle.PageNumber, left: muscle.PageNumber) !void {
     // Zero marks the end of a sibling chain; page zero contains database metadata.
     if (page_number == 0) return;
-    var page = try self.context.pager.get_page(Page, page_number);
+    const page = try self.context.pager.get_mut(.data_page, page_number);
+    defer self.context.pager.release(page_number);
     page.left = left;
-    try self.context.pager.update_page(page_number, &page);
 }
 
 fn free_page(self: *Self, page_number: muscle.PageNumber) !void {
-    const freeing = try self.context.pager.get_page(Page, page_number);
-    if (freeing.left > 0) {
-        var left = try self.context.pager.get_page(Page, freeing.left);
-        left.right = freeing.right;
-        try self.context.pager.update_page(freeing.left, &left);
+    const neighbors = blk: {
+        const page = try self.context.pager.get(.data_page, page_number);
+        defer self.context.pager.release(page_number);
+        break :blk .{ .left = page.left, .right = page.right };
+    };
+    if (neighbors.left > 0) {
+        const left = try self.context.pager.get_mut(.data_page, neighbors.left);
+        defer self.context.pager.release(neighbors.left);
+        left.right = neighbors.right;
     }
-
-    if (freeing.right > 0) {
-        var right = try self.context.pager.get_page(Page, freeing.right);
-        right.left = freeing.left;
-        try self.context.pager.update_page(freeing.right, &right);
-    }
+    try self.update_left_pointer(neighbors.right, neighbors.left);
 
     try self.context.pager.free(self.context.catalog.metadata, page_number);
 }
@@ -517,12 +544,13 @@ fn get_divider_key(
         while (true) {
             assert(curr > 0);
 
-            var curr_page = try self.context.pager.get_page(Page, curr);
+            const current = curr;
+            const curr_page = try self.context.pager.get(.data_page, current);
+            defer self.context.pager.release(current);
 
             if (curr_page.is_leaf()) {
                 const cell = curr_page.cell_at_slot(curr_page.num_slots - 1);
-                slice = cell.get_keys_slice(!curr_page.is_leaf(), self.primary_key_data_type);
-                break;
+                return try self.context.arena.dupe(u8, cell.get_keys_slice(false, self.primary_key_data_type));
             }
 
             // traverse towards right
@@ -540,6 +568,8 @@ fn update_internal_node_with_change_info(
     node: *Page,
     change_info: *const TreeChangeInfo,
 ) !void {
+    const pager = self.context.pager;
+
     for (change_info.sibling_updates.const_slice()) |info| {
         if (info.sibling_page_number == 0) {
             // we have freed child attached to this node
@@ -560,12 +590,9 @@ fn update_internal_node_with_change_info(
                 break;
             }
 
-            const sibling_node = try self.context.pager.get_page(Page, info.sibling_page_number);
-            const divider_cell = Cell.init(
-                try self.get_divider_key(&sibling_node),
-                info.sibling_page_number,
-            );
-
+            const sibling_node = try pager.get(.data_page, info.sibling_page_number);
+            defer pager.release(info.sibling_page_number);
+            const divider_cell = Cell.init(try self.get_divider_key(sibling_node), info.sibling_page_number);
             try node.update(divider_cell, info.sibling_slot_index);
         }
     }
@@ -578,21 +605,18 @@ fn update_internal_node_with_change_info(
 
         // if the last sibling is the right child
         if (last_sibling_info.sibling_slot_index == node.num_slots) {
-            assert(last_sibling_info.sibling_page_number == node.right_child);
-
-            const curr_last_node = try self.context.pager.get_page(Page, node.right_child);
+            const right_child = node.right_child;
+            assert(last_sibling_info.sibling_page_number == right_child);
+            const curr_last_node = try pager.get(.data_page, right_child);
+            defer pager.release(right_child);
             // right_child will become left_child of divider key
-            divider_cell = Cell.init(
-                try self.get_divider_key(&curr_last_node),
-                node.right_child,
-            );
-
+            divider_cell = Cell.init(try self.get_divider_key(curr_last_node), right_child);
             try node.append(divider_cell);
             node.right_child = new_page_number;
         } else {
-            const new_page_node = try self.context.pager.get_page(Page, new_page_number);
-            divider_cell = Cell.init(try self.get_divider_key(&new_page_node), new_page_number);
-
+            const new_page_node = try pager.get(.data_page, new_page_number);
+            defer pager.release(new_page_number);
+            divider_cell = Cell.init(try self.get_divider_key(new_page_node), new_page_number);
             try node.insert(divider_cell, last_sibling_info.sibling_slot_index + 1);
         }
     }
@@ -602,7 +626,7 @@ fn update_internal_node_with_change_info(
 // prev distribution change with existing cells
 fn calculate_space_after_modifications(
     self: *Self,
-    curr_state: *Page,
+    curr_state: *const Page,
     change_info: *const TreeChangeInfo,
 ) !usize {
     var space_needed: usize = 0;
@@ -633,8 +657,9 @@ fn calculate_space_after_modifications(
                 space_needed -= last_increment;
             }
         } else {
-            const node = try self.context.pager.get_page(Page, info.sibling_page_number);
-            const cell_size = (try self.get_divider_key(&node)).len + Cell.HEADER_SIZE;
+            const node = try self.context.pager.get(.data_page, info.sibling_page_number);
+            defer self.context.pager.release(info.sibling_page_number);
+            const cell_size = (try self.get_divider_key(node)).len + Cell.HEADER_SIZE;
             last_increment = cell_size + @sizeOf(Page.SlotArrayEntry);
             space_needed += last_increment;
         }
@@ -649,8 +674,9 @@ fn calculate_space_after_modifications(
     }
 
     if (change_info.newly_created_page) |new_page_number| {
-        const node = try self.context.pager.get_page(Page, new_page_number);
-        const new_cell_size = (try self.get_divider_key(&node)).len + Cell.HEADER_SIZE;
+        const node = try self.context.pager.get(.data_page, new_page_number);
+        defer self.context.pager.release(new_page_number);
+        const new_cell_size = (try self.get_divider_key(node)).len + Cell.HEADER_SIZE;
         space_needed += @intCast(new_cell_size);
         space_needed += @sizeOf(Page.SlotArrayEntry);
     }
@@ -666,6 +692,9 @@ fn modify_leaf_node(
     cell_page_number: muscle.PageNumber,
     cell_slot_index: Page.SlotArrayIndex,
 ) !TreeChangeInfo {
+    const right_neighbor = siblings.get(siblings.len - 1).page.right;
+    const arena = self.context.arena;
+
     var raw_cells = std.ArrayList([]u8).empty;
     //defer {
     //    for (raw_cells.items) |slice| {
@@ -682,30 +711,30 @@ fn modify_leaf_node(
             if (s.page_number == cell_page_number and slot == cell_slot_index) {
                 // if it's a new cell then we need to add this new cell before existing cell
                 if (is_new_cell) {
-                    bytes_slice = try self.context.arena.alloc(u8, cell.size);
+                    bytes_slice = try arena.alloc(u8, cell.size);
                     cell.to_bytes(bytes_slice);
-                    try raw_cells.append(self.context.arena, bytes_slice);
+                    try raw_cells.append(arena, bytes_slice);
 
                     // add existing cell
-                    bytes_slice = try self.context.arena.dupe(u8, s.page.raw_cell_slice_at_slot(@intCast(slot)));
-                    try raw_cells.append(self.context.arena, bytes_slice);
+                    bytes_slice = try arena.dupe(u8, s.page.raw_cell_slice_at_slot(@intCast(slot)));
+                    try raw_cells.append(arena, bytes_slice);
                 } else {
                     // skip adding existing cell and only add new cell
-                    bytes_slice = try self.context.arena.alloc(u8, cell.size);
+                    bytes_slice = try arena.alloc(u8, cell.size);
                     cell.to_bytes(bytes_slice);
-                    try raw_cells.append(self.context.arena, bytes_slice);
+                    try raw_cells.append(arena, bytes_slice);
                 }
             } else {
-                bytes_slice = try self.context.arena.dupe(u8, s.page.raw_cell_slice_at_slot(@intCast(slot)));
-                try raw_cells.append(self.context.arena, bytes_slice);
+                bytes_slice = try arena.dupe(u8, s.page.raw_cell_slice_at_slot(@intCast(slot)));
+                try raw_cells.append(arena, bytes_slice);
             }
         }
 
         // if we need to insert at last
         if (s.page_number == cell_page_number and cell_slot_index == s.page.num_slots) {
-            const bytes_slice = try self.context.arena.alloc(u8, cell.size);
+            const bytes_slice = try arena.alloc(u8, cell.size);
             cell.to_bytes(bytes_slice);
-            try raw_cells.append(self.context.arena, bytes_slice);
+            try raw_cells.append(arena, bytes_slice);
         }
 
         // reset sibling
@@ -723,7 +752,9 @@ fn modify_leaf_node(
 
     for (siblings.slice(), 0..) |*sib, i| {
         if (curr == raw_cells.items.len) {
-            try self.free_page(sib.page_number);
+            self.context.pager.release(sib.page_number);
+            sib.pinned = false;
+            try self.context.pager.free(self.context.catalog.metadata, sib.page_number);
             // mark siblings as free
             change_info.sibling_updates.push(.{
                 .sibling_slot_index = sib.slot_index,
@@ -754,15 +785,14 @@ fn modify_leaf_node(
 
             curr += 1;
         }
-
-        // save this sibling
-        try self.context.pager.update_page(sib.page_number, &sib.page);
     }
 
     // if we still have cells we need to create new page
     if (curr < raw_cells.items.len) {
-        const new_page_number = try self.context.pager.alloc_free_page(.data_page, self.context.catalog.metadata);
-        var new_page = Page.init();
+        const allocated = try self.context.pager.get_free(.data_page, self.context.catalog.metadata);
+        defer self.context.pager.release(allocated.page_number);
+        const new_page_number = allocated.page_number;
+        const new_page = allocated.ptr;
 
         while (curr < raw_cells.items.len) {
             try new_page.append(Cell.from_bytes(raw_cells.items[curr]));
@@ -777,24 +807,17 @@ fn modify_leaf_node(
         last_sibling.page.right = new_page_number;
         new_page.left = last_sibling.page_number;
 
-        // save
-        try self.context.pager.update_page(last_sibling.page_number, &last_sibling.page);
-        try self.context.pager.update_page(new_page_number, &new_page);
         try self.update_left_pointer(last_siblings_right_neighbor_page, new_page_number);
 
         change_info.newly_created_page = new_page_number;
     } else {
         // when we have freed some siblings we need to adjust left, right pointers
         if (last_filled_sibling_index < siblings.len - 1) {
-            //var last_filled_sibling = &siblings.get(last_filled_sibling_index);
             var last_filled_sibling = &siblings.buffer[last_filled_sibling_index];
-            const last_sibling = siblings.get(siblings.len - 1);
 
-            last_filled_sibling.page.right = last_sibling.page.right;
+            last_filled_sibling.page.right = right_neighbor;
 
-            // save
-            try self.context.pager.update_page(last_filled_sibling.page_number, &last_filled_sibling.page);
-            try self.update_left_pointer(last_sibling.page.right, last_filled_sibling.page_number);
+            try self.update_left_pointer(right_neighbor, last_filled_sibling.page_number);
         }
     }
 
@@ -804,9 +827,10 @@ fn modify_leaf_node(
 fn split_internal_root(
     self: *Self,
     root: *Page,
-    root_page_number: muscle.PageNumber,
     change_info: TreeChangeInfo,
 ) !void {
+    const pager = self.context.pager;
+
     var raw_cells = try std.ArrayList([]u8).initCapacity(
         self.context.arena,
         root.num_slots + 1,
@@ -846,11 +870,9 @@ fn split_internal_root(
         var cell: Cell = undefined;
         var bytes_slice: []u8 = undefined;
 
-        const sibling = try self.context.pager.get_page(Page, sibling_info.sibling_page_number);
-        cell = Cell.init(
-            try self.get_divider_key(&sibling),
-            sibling_info.sibling_page_number,
-        );
+        const sibling = try pager.get(.data_page, sibling_info.sibling_page_number);
+        defer pager.release(sibling_info.sibling_page_number);
+        cell = Cell.init(try self.get_divider_key(sibling), sibling_info.sibling_page_number);
         bytes_slice = try self.context.arena.alloc(u8, cell.size);
         cell.to_bytes(bytes_slice);
         try raw_cells.append(self.context.arena, bytes_slice);
@@ -862,8 +884,9 @@ fn split_internal_root(
             // cell content depends new page
             var cell: Cell = undefined;
 
-            const new_page = try self.context.pager.get_page(Page, new_page_number);
-            cell = Cell.init(try self.get_divider_key(&new_page), new_page_number);
+            const new_page = try pager.get(.data_page, new_page_number);
+            defer pager.release(new_page_number);
+            cell = Cell.init(try self.get_divider_key(new_page), new_page_number);
             const bytes_slice = try self.context.arena.alloc(u8, cell.size);
             cell.to_bytes(bytes_slice);
             try raw_cells.append(self.context.arena, bytes_slice);
@@ -883,14 +906,14 @@ fn split_internal_root(
 
     // distribute
     {
-        var left = Page.init();
-        var right = Page.init();
         var new_root = Page.init();
 
-        const left_page_number = try self.context.pager.alloc_free_page(.data_page, self.context.catalog.metadata);
-        const right_page_number = try self.context.pager.alloc_free_page(.data_page, self.context.catalog.metadata);
+        const left = try pager.get_free(.data_page, self.context.catalog.metadata);
+        defer pager.release(left.page_number);
+        const right = try pager.get_free(.data_page, self.context.catalog.metadata);
+        defer pager.release(right.page_number);
 
-        // we need to have atleast one cell inside right so our logic is designed for that
+        // we need to have at least one cell inside right so our logic is designed for that
         // @Perf: we can probably try to improve the logic and try to distribute such that difference between left's size and right's size is as minimal as possible
 
         assert(raw_cells.items.len > 2);
@@ -904,7 +927,7 @@ fn split_internal_root(
             }
 
             if (!fill_right) {
-                left.append(cell) catch |err| {
+                left.ptr.append(cell) catch |err| {
                     assert(err == error.Overflow);
                     fill_right = true;
                 };
@@ -912,26 +935,23 @@ fn split_internal_root(
 
             if (fill_right) {
                 if (new_root.num_slots == 0) {
-                    left.right_child = cell.left_child;
-                    cell.left_child = left_page_number;
+                    left.ptr.right_child = cell.left_child;
+                    cell.left_child = left.page_number;
                     try new_root.append(cell);
-                    new_root.right_child = right_page_number;
+                    new_root.right_child = right.page_number;
                 } else {
-                    try right.append(cell);
+                    try right.ptr.append(cell);
                 }
             }
         }
 
-        right.right_child = root.right_child;
-        left.right = right_page_number;
-        right.left = left_page_number;
+        right.ptr.right_child = root.right_child;
+        left.ptr.right = right.page_number;
+        right.ptr.left = left.page_number;
 
-        // After distribution we should have atleast one cell inside right
-        assert(right.num_slots > 0);
-
-        try self.context.pager.update_page(root_page_number, &new_root);
-        try self.context.pager.update_page(left_page_number, &left);
-        try self.context.pager.update_page(right_page_number, &right);
+        // After distribution we should have at least one cell inside right
+        assert(right.ptr.num_slots > 0);
+        root.* = new_root;
     }
 }
 
@@ -943,6 +963,7 @@ fn modify_internal_node(
     // previously done updates to page which is amongst loaded siblings
     change_info: *const TreeChangeInfo,
 ) !TreeChangeInfo {
+    const right_neighbor = siblings.get(siblings.len - 1).page.right;
     var next_change_info = TreeChangeInfo{
         .sibling_updates = SiblingUpdateInfo{},
     };
@@ -958,7 +979,7 @@ fn modify_internal_node(
     // for all right_child's we will create a cell so that it's easy when we start putting them
     for (siblings.slice()) |*sibling_info| {
         const sibling_page_number = sibling_info.page_number;
-        var sibling = &sibling_info.page;
+        const sibling = sibling_info.page;
         var bytes_slice: []u8 = undefined;
 
         if (sibling_page_number == change_info_page_number) {
@@ -981,9 +1002,10 @@ fn modify_internal_node(
                     break;
                 }
 
-                const node = try self.context.pager.get_page(Page, info.sibling_page_number);
+                const node = try self.context.pager.get(.data_page, info.sibling_page_number);
+                defer self.context.pager.release(info.sibling_page_number);
                 const cell = Cell.init(
-                    try self.get_divider_key(&node),
+                    try self.get_divider_key(node),
                     info.sibling_page_number,
                 );
                 bytes_slice = try self.context.arena.alloc(u8, cell.size);
@@ -993,8 +1015,9 @@ fn modify_internal_node(
 
             // new ones should be added before adding remaining
             if (change_info.newly_created_page) |new_page_number| {
-                const new_page = try self.context.pager.get_page(Page, new_page_number);
-                const cell = Cell.init(try self.get_divider_key(&new_page), new_page_number);
+                const new_page = try self.context.pager.get(.data_page, new_page_number);
+                defer self.context.pager.release(new_page_number);
+                const cell = Cell.init(try self.get_divider_key(new_page), new_page_number);
                 bytes_slice = try self.context.arena.alloc(u8, cell.size);
                 cell.to_bytes(bytes_slice);
                 try raw_cells.append(self.context.arena, bytes_slice);
@@ -1005,9 +1028,10 @@ fn modify_internal_node(
                 for (last_updated_slot_index + 1..sibling.num_slots + 1) |slot_index| {
                     // check if this is right child
                     if (slot_index == sibling.num_slots) {
-                        const right_child = try self.context.pager.get_page(Page, sibling.right_child);
+                        const right_child = try self.context.pager.get(.data_page, sibling.right_child);
+                        defer self.context.pager.release(sibling.right_child);
                         const cell = Cell.init(
-                            try self.get_divider_key(&right_child),
+                            try self.get_divider_key(right_child),
                             sibling.right_child,
                         );
                         bytes_slice = try self.context.arena.alloc(u8, cell.size);
@@ -1030,9 +1054,10 @@ fn modify_internal_node(
 
             {
                 // Note: this can be also obtained from just copying cell from parent if parent is available here we can skip loading right_child
-                const right_child = try self.context.pager.get_page(Page, sibling.right_child);
+                const right_child = try self.context.pager.get(.data_page, sibling.right_child);
+                defer self.context.pager.release(sibling.right_child);
                 const cell = Cell.init(
-                    try self.get_divider_key(&right_child),
+                    try self.get_divider_key(right_child),
                     sibling.right_child,
                 );
                 bytes_slice = try self.context.arena.alloc(u8, cell.size);
@@ -1056,7 +1081,9 @@ fn modify_internal_node(
     var last_filled_sibling_index: u16 = 0;
     for (siblings.slice(), 0..) |*sib, i| {
         if (curr == raw_cells.items.len) {
-            try self.free_page(sib.page_number);
+            self.context.pager.release(sib.page_number);
+            sib.pinned = false;
+            try self.context.pager.free(self.context.catalog.metadata, sib.page_number);
             // mark siblings as free
             next_change_info.sibling_updates.push(.{
                 .sibling_slot_index = sib.slot_index,
@@ -1114,9 +1141,6 @@ fn modify_internal_node(
 
             curr += 1;
         }
-
-        // save this sibling
-        try self.context.pager.update_page(sib.page_number, &sib.page);
     }
 
     // if we still have cells we need to create new page
@@ -1124,8 +1148,10 @@ fn modify_internal_node(
         // we shouldn't have only have one cell at this point
         assert(raw_cells.items.len - curr > 1);
 
-        const new_page_number = try self.context.pager.alloc_free_page(.data_page, self.context.catalog.metadata);
-        var new_page = Page.init();
+        const allocated = try self.context.pager.get_free(.data_page, self.context.catalog.metadata);
+        defer self.context.pager.release(allocated.page_number);
+        const new_page_number = allocated.page_number;
+        const new_page = allocated.ptr;
 
         for (curr..raw_cells.items.len - 1) |i| {
             try new_page.append(Cell.from_bytes(raw_cells.items[i]));
@@ -1145,9 +1171,6 @@ fn modify_internal_node(
         last_sibling.page.right = new_page_number;
         new_page.left = last_sibling.page_number;
 
-        // save both last sibling and new page
-        try self.context.pager.update_page(last_sibling.page_number, &last_sibling.page);
-        try self.context.pager.update_page(new_page_number, &new_page);
         try self.update_left_pointer(last_siblings_right_neighbor_page, new_page_number);
 
         next_change_info.newly_created_page = new_page_number;
@@ -1155,13 +1178,10 @@ fn modify_internal_node(
     // when we have freed some siblings we need to adjust left, right pointers
     else if (last_filled_sibling_index < siblings.len - 1) {
         var last_filled_sibling = &siblings.buffer[last_filled_sibling_index];
-        const last_sibling = siblings.get(siblings.len - 1);
 
-        last_filled_sibling.page.right = last_sibling.page.right;
+        last_filled_sibling.page.right = right_neighbor;
 
-        // save
-        try self.context.pager.update_page(last_filled_sibling.page_number, &last_filled_sibling.page);
-        try self.update_left_pointer(last_sibling.page.right, last_filled_sibling.page_number);
+        try self.update_left_pointer(right_neighbor, last_filled_sibling.page_number);
     }
 
     return next_change_info;
@@ -1170,28 +1190,28 @@ fn modify_internal_node(
 fn split_leaf_root(
     self: *Self,
     root: *Page,
-    root_page_number: muscle.PageNumber,
     is_new_cell: bool,
     cell: Cell,
     slot_index: Page.SlotArrayIndex,
 ) !void {
-    var left = Page.init();
-    var right = Page.init();
-    const left_page_number = try self.context.pager.alloc_free_page(.data_page, self.context.catalog.metadata);
-    const right_page_number = try self.context.pager.alloc_free_page(.data_page, self.context.catalog.metadata);
+    const pager = self.context.pager;
+    const left = try pager.get_free(.data_page, self.context.catalog.metadata);
+    defer pager.release(left.page_number);
+    const right = try pager.get_free(.data_page, self.context.catalog.metadata);
+    defer pager.release(right.page_number);
 
     var fill_right = false;
     for (0..root.num_slots) |curr_slot| {
         if (curr_slot == slot_index) {
             if (!fill_right) {
-                left.append(cell) catch |err| {
+                left.ptr.append(cell) catch |err| {
                     assert(err == error.Overflow);
                     fill_right = true;
                 };
             }
 
             if (fill_right) {
-                try right.append(cell);
+                try right.ptr.append(cell);
             }
 
             if (!is_new_cell) continue;
@@ -1199,49 +1219,44 @@ fn split_leaf_root(
 
         const curr_cell = root.cell_at_slot(@intCast(curr_slot));
         if (!fill_right) {
-            left.append(curr_cell) catch |err| {
+            left.ptr.append(curr_cell) catch |err| {
                 assert(err == error.Overflow);
                 fill_right = true;
             };
         }
 
         if (fill_right) {
-            try right.append(curr_cell);
+            try right.ptr.append(curr_cell);
         }
     }
 
     // if the cell is meant to be inserted at last
     if (slot_index == root.num_slots) {
         if (!fill_right) {
-            left.append(cell) catch |err| {
+            left.ptr.append(cell) catch |err| {
                 assert(err == error.Overflow);
                 fill_right = true;
             };
         }
 
         if (fill_right) {
-            try right.append(cell);
+            try right.ptr.append(cell);
         }
     }
 
     // pivot is the last cell inside the left
-    const pivot_cell = Cell.init(try self.get_divider_key(&left), left_page_number);
+    const pivot_cell = Cell.init(try self.get_divider_key(left.ptr), left.page_number);
 
     // reset the root
     root.reset_content();
     // attach right page
-    root.right_child = right_page_number;
+    root.right_child = right.page_number;
     // attach left page
     try root.append(pivot_cell);
 
     // set left and right pointers
-    left.right = right_page_number;
-    right.left = left_page_number;
-
-    // persist
-    try self.context.pager.update_page(root_page_number, root);
-    try self.context.pager.update_page(left_page_number, &left);
-    try self.context.pager.update_page(right_page_number, &right);
+    left.ptr.right = right.page_number;
+    right.ptr.left = left.page_number;
 }
 
 test {

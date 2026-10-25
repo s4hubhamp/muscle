@@ -1,7 +1,7 @@
 const std = @import("std");
-const muscle = @import("../muscle.zig");
-
 const assert = std.debug.assert;
+
+const muscle = @import("../muscle.zig");
 const serde = muscle.common.serde;
 
 // @todo once we rename Page -> DataPage, we can rename below to simply Page
@@ -23,6 +23,24 @@ pub const _Page = union(enum) {
             .data_page => .{ .data_page = Page.init() },
             .free_page => .{ .free_page = FreePage.init() },
             .overflow_page => .{ .overflow_page = OverflowPage.init() },
+        };
+    }
+
+    pub fn init_from_bytes(comptime tag: PageType, buf: []u8) @This() {
+        return switch (tag) {
+            .metadata_page => .{ .metadata_page = serde.deserialize_page(DBMetadataPage, buf) },
+            .data_page => .{ .data_page = serde.deserialize_page(Page, buf) },
+            .free_page => .{ .free_page = serde.deserialize_page(FreePage, buf) },
+            .overflow_page => .{ .overflow_page = serde.deserialize_page(OverflowPage, buf) },
+        };
+    }
+
+    pub fn value_type(comptime tag: PageType) type {
+        return switch (tag) {
+            .metadata_page => DBMetadataPage,
+            .data_page => Page,
+            .free_page => FreePage,
+            .overflow_page => OverflowPage,
         };
     }
 

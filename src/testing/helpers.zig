@@ -69,8 +69,13 @@ pub const PageManagerFixture = struct {
     tmp_dir: std.testing.TmpDir,
     file_path: []const u8,
     pager: ?muscle.PageManager,
+    cache_size: usize,
 
     pub fn init() !*PageManagerFixture {
+        return initWithCacheSize(muscle.PageManager.DEFAULT_CACHE_SIZE);
+    }
+
+    pub fn initWithCacheSize(cache_size: usize) !*PageManagerFixture {
         const allocator = std.testing.allocator;
         const self = try allocator.create(PageManagerFixture);
         errdefer allocator.destroy(self);
@@ -80,14 +85,15 @@ pub const PageManagerFixture = struct {
         defer allocator.free(directory);
         self.file_path = try std.fs.path.join(allocator, &.{ directory, "pager.db" });
         errdefer allocator.free(self.file_path);
-        self.pager = try muscle.PageManager.init(self.file_path, allocator);
+        self.cache_size = cache_size;
+        self.pager = try muscle.PageManager.init(self.file_path, cache_size, allocator);
         return self;
     }
 
     pub fn reopen(self: *PageManagerFixture) !void {
         if (self.pager) |*pager| pager.deinit();
         self.pager = null;
-        self.pager = try muscle.PageManager.init(self.file_path, std.testing.allocator);
+        self.pager = try muscle.PageManager.init(self.file_path, self.cache_size, std.testing.allocator);
     }
 
     pub fn deinit(self: *PageManagerFixture) void {
