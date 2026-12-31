@@ -7,7 +7,7 @@ const logger = std.log.scoped(.journal);
 const assert = std.debug.assert;
 const PAGE_SIZE = muscle.PAGE_SIZE;
 
-pub const MAX_JOURNAL_UNSAVED_ENTRIES = 128;
+pub const JOURNAL_IN_MEM_CAP = 128;
 
 // Journal stores the original state of pages before update/delete operations
 // If update/delete fails in the middle we can rollback to original state
@@ -20,10 +20,11 @@ io: IO,
 // Keep unsaved page copies on the heap: embedding them makes database init
 // consume large stack frames when Journal and PageManager are returned by value.
 allocator: std.mem.Allocator,
-entries: *muscle.common.BoundedArray(JournalEntry, MAX_JOURNAL_UNSAVED_ENTRIES),
-// this metadata does not contain newer stuff from entries. This is just an already saved stuff
+entries: *JournalEntries,
+// this metadata does not contain newer stuff from entries. it contains persisted state on disk
 metadata: JournalMetadataPage,
 
+const JournalEntries = muscle.common.BoundedArray(JournalEntry, JOURNAL_IN_MEM_CAP);
 const JournalEntry = struct {
     page_number: u32,
     entry: [muscle.PAGE_SIZE]u8,
@@ -68,7 +69,7 @@ pub fn init(allocator: std.mem.Allocator, database_file_path: []const u8) !Journ
         metadata = JournalMetadataPage.init();
     }
 
-    const entries = try allocator.create(muscle.common.BoundedArray(JournalEntry, MAX_JOURNAL_UNSAVED_ENTRIES));
+    const entries = try allocator.create(JournalEntries);
     entries.len = 0;
     return Journal{
         .io = io,
@@ -184,9 +185,13 @@ pub fn persist(self: *Journal) !void {
 }
 
 // clear the journal file
-// this gets called only when whole query execution is completed
 pub fn clear(self: *Journal) !void {
-    self.entries.clear();
-    self.metadata = JournalMetadataPage.init();
-    try self.io.truncate(0);
+    if (self.entries.len > 0 or
+        self.metadata.n_pages > 0 or
+        self.metadata.first_new_alloced_page > 0)
+    {
+        self.entries.clear();
+        self.metadata = JournalMetadataPage.init();
+        try self.io.truncate(0);
+    }
 }

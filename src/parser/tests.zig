@@ -12,7 +12,7 @@ test "parseSelect" {
     defer arena.deinit();
 
     var pager = try muscle.PageManager.init(file.file_path, muscle.PageManager.DEFAULT_CACHE_SIZE, std.testing.allocator);
-    var catalog = try muscle.Catalog_Manager.init(std.testing.allocator, &pager);
+    var catalog = try muscle.CatalogManager.init(std.testing.allocator, &pager);
     defer {
         pager.deinit();
         catalog.deinit();
@@ -128,7 +128,7 @@ test "parseInsert" {
     defer arena.deinit();
 
     var pager = try muscle.PageManager.init(file.file_path, muscle.PageManager.DEFAULT_CACHE_SIZE, std.testing.allocator);
-    var catalog = try muscle.Catalog_Manager.init(std.testing.allocator, &pager);
+    var catalog = try muscle.CatalogManager.init(std.testing.allocator, &pager);
     defer {
         pager.deinit();
         catalog.deinit();
@@ -246,7 +246,7 @@ test "parseUpdate" {
     defer arena.deinit();
 
     var pager = try muscle.PageManager.init(file.file_path, muscle.PageManager.DEFAULT_CACHE_SIZE, std.testing.allocator);
-    var catalog = try muscle.Catalog_Manager.init(std.testing.allocator, &pager);
+    var catalog = try muscle.CatalogManager.init(std.testing.allocator, &pager);
     defer {
         pager.deinit();
         catalog.deinit();
@@ -364,7 +364,7 @@ test "parseCreateTable" {
     defer arena.deinit();
 
     var pager = try muscle.PageManager.init(file.file_path, muscle.PageManager.DEFAULT_CACHE_SIZE, std.testing.allocator);
-    var catalog = try muscle.Catalog_Manager.init(std.testing.allocator, &pager);
+    var catalog = try muscle.CatalogManager.init(std.testing.allocator, &pager);
     defer {
         pager.deinit();
         catalog.deinit();
@@ -642,7 +642,7 @@ test "parseDropTable" {
     defer arena.deinit();
 
     var pager = try muscle.PageManager.init(file.file_path, muscle.PageManager.DEFAULT_CACHE_SIZE, std.testing.allocator);
-    var catalog = try muscle.Catalog_Manager.init(std.testing.allocator, &pager);
+    var catalog = try muscle.CatalogManager.init(std.testing.allocator, &pager);
     defer {
         pager.deinit();
         catalog.deinit();
@@ -821,7 +821,7 @@ test "parseDelete" {
     defer arena.deinit();
 
     var pager = try muscle.PageManager.init(file.file_path, muscle.PageManager.DEFAULT_CACHE_SIZE, std.testing.allocator);
-    var catalog = try muscle.Catalog_Manager.init(std.testing.allocator, &pager);
+    var catalog = try muscle.CatalogManager.init(std.testing.allocator, &pager);
     defer {
         pager.deinit();
         catalog.deinit();

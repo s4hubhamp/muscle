@@ -1,9 +1,5 @@
 const std = @import("std");
 const muscle = @import("./muscle.zig");
-const query_result = @import("query_result.zig");
-const QueryContext = @import("QueryContext.zig");
-
-const logger = std.log.scoped(.executor);
 
 const assert = std.debug.assert;
 const BTree = muscle.BTree;
@@ -12,12 +8,16 @@ const page_types = muscle.page_types;
 const PageManager = muscle.PageManager;
 const BoundedArray = muscle.common.BoundedArray;
 const serde = muscle.common.serde;
+const query_result = muscle.query_result;
+const QueryContext = muscle.QueryContext;
+
+const logger = std.log.scoped(.executor);
 
 // The database object. This is main API to interact with the database.
 pub const Muscle = struct {
     allocator: std.mem.Allocator,
     pager: PageManager,
-    catalog: muscle.Catalog_Manager,
+    catalog: muscle.CatalogManager,
 
     pub fn init(allocator: std.mem.Allocator, database_file_path: []const u8) !Muscle {
         var pager = try PageManager.init(database_file_path, PageManager.DEFAULT_CACHE_SIZE, allocator);
@@ -29,7 +29,7 @@ pub const Muscle = struct {
 
         // rollback could update catalog hence we init it after rollback
         // Important: This should be called after page.init()
-        const catalog = try muscle.Catalog_Manager.init(allocator, &pager);
+        const catalog = try muscle.CatalogManager.init(allocator, &pager);
 
         return Muscle{ .allocator = allocator, .pager = pager, .catalog = catalog };
     }
@@ -148,7 +148,7 @@ pub const Muscle = struct {
 
     fn rollback_and_refresh(self: *Muscle) !void {
         try self.pager.rollback();
-        const catalog = try muscle.Catalog_Manager.init(self.allocator, &self.pager);
+        const catalog = try muscle.CatalogManager.init(self.allocator, &self.pager);
         self.catalog.deinit();
         self.catalog = catalog;
     }

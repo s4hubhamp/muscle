@@ -604,7 +604,7 @@ test "create_table keeps explicit and generated primary keys first" {
             try std.testing.expect(inserted == .data);
         }
         try db.pager.commit(true);
-        const reloaded_catalog = try muscle.Catalog_Manager.init(allocator, &db.pager);
+        const reloaded_catalog = try muscle.CatalogManager.init(allocator, &db.pager);
         db.catalog.deinit();
         db.catalog = reloaded_catalog;
 

@@ -8,13 +8,13 @@ input: []const u8, // query string
 arena: std.mem.Allocator,
 result: query_result.QueryResult = .{ .data = .{} },
 pager: *muscle.PageManager,
-catalog: *muscle.Catalog_Manager,
+catalog: *muscle.CatalogManager,
 
 pub fn init(
     arena: std.mem.Allocator,
     input: []const u8,
     pager: *muscle.PageManager,
-    catalog: *muscle.Catalog_Manager,
+    catalog: *muscle.CatalogManager,
 ) QueryContext {
     return QueryContext{
         .arena = arena,
